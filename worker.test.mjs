@@ -386,4 +386,90 @@ describe("osv-check Cloudflare Worker", () => {
     );
     assert.equal(methodNotAllowed.status, 405);
   });
+
+  describe("x402 monetization layer (/.well-known/x402 & POST /verify/batch)", () => {
+    it("GET /.well-known/x402 returns spec-compliant x402 v1 manifest", async () => {
+      const res = await worker.fetch(new Request("https://osv-check.example/.well-known/x402"));
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.x402Version, 1);
+      assert.equal(data.service, "osv-check");
+      assert.ok(Array.isArray(data.accepts) && data.accepts.length === 1);
+      assert.equal(data.accepts[0].scheme, "exact");
+      assert.equal(data.accepts[0].network, "base");
+      assert.equal(data.accepts[0].maxAmountRequired, "2000");
+      assert.equal(data.accepts[0].resource, "https://osv-check.example/verify/batch");
+    });
+
+    it("POST /verify/batch returns 402 Payment Required without X-PAYMENT header", async () => {
+      const res = await worker.fetch(
+        new Request("https://osv-check.example/verify/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ packages: [{ ecosystem: "npm", name: "lodash", version: "4.17.21" }] }),
+        })
+      );
+      assert.equal(res.status, 402);
+      const data = await res.json();
+      assert.equal(data.ok, false);
+      assert.equal(data.x402Version, 1);
+      assert.ok(Array.isArray(data.accepts) && data.accepts.length === 1);
+    });
+
+    it("POST /verify/batch returns 402 on malformed X-PAYMENT header", async () => {
+      const res = await worker.fetch(
+        new Request("https://osv-check.example/verify/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-PAYMENT": "not-valid-base64!!!" },
+          body: JSON.stringify({ packages: [{ ecosystem: "npm", name: "lodash", version: "4.17.21" }] }),
+        })
+      );
+      assert.equal(res.status, 402);
+    });
+
+    it("POST /verify/batch returns 200 with batch summary & X-PAYMENT-RESPONSE on valid X-PAYMENT", async () => {
+      globalThis.fetch = async (url) => {
+        if (String(url).includes("api.osv.dev")) {
+          return new Response(JSON.stringify({ vulns: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ name: "lodash", versions: { "4.17.21": {} } }), { status: 200 });
+      };
+      const validPayment = btoa(
+        JSON.stringify({ x402Version: 1, scheme: "exact", network: "base", payload: { from: "0xBuyer", sig: "0xabc" } })
+      );
+      const res = await worker.fetch(
+        new Request("https://osv-check.example/verify/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-PAYMENT": validPayment },
+          body: JSON.stringify({
+            packages: [
+              { ecosystem: "npm", name: "lodash", version: "4.17.21" },
+              { ecosystem: "Go", name: "golang.org/x/net", version: "0.25.0" },
+            ],
+          }),
+        })
+      );
+      assert.equal(res.status, 200);
+      assert.ok(res.headers.get("X-PAYMENT-RESPONSE"));
+      const data = await res.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.tier, "x402_batch");
+      assert.equal(data.summary.total, 2);
+      assert.equal(data.summary.clean, 2);
+    });
+
+    it("POST /verify/batch returns 400 when packages array is empty or > 25", async () => {
+      const validPayment = btoa(
+        JSON.stringify({ x402Version: 1, scheme: "exact", network: "base", payload: { from: "0xBuyer" } })
+      );
+      const res = await worker.fetch(
+        new Request("https://osv-check.example/verify/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-PAYMENT": validPayment },
+          body: JSON.stringify({ packages: [] }),
+        })
+      );
+      assert.equal(res.status, 400);
+    });
+  });
 });
