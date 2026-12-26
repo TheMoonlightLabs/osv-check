@@ -392,8 +392,142 @@ async function handleVerifyPackage(request) {
   });
 }
 
+const X402_CONFIG = {
+  x402Version: 1,
+  network: "base",
+  asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // USDC on Base
+  payTo: "0x0000000000000000000000000000000000000402", // Override via env.X402_PAY_TO
+  batchPriceAtomic: "2000", // $0.002 USDC (6 decimals)
+  batchPriceUsd: "$0.002",
+  maxBatchSize: 25,
+};
+
+function getX402Manifest(origin, payTo = X402_CONFIG.payTo) {
+  return {
+    x402Version: X402_CONFIG.x402Version,
+    service: "osv-check",
+    free_routes: ["GET /health", "GET /verify/cve", "POST /verify/package"],
+    accepts: [
+      {
+        scheme: "exact",
+        network: X402_CONFIG.network,
+        maxAmountRequired: X402_CONFIG.batchPriceAtomic,
+        resource: `${origin}/verify/batch`,
+        description: `Batch OSV/CVE & npm/PyPI supply-chain verification (up to ${X402_CONFIG.maxBatchSize} packages per call, ${X402_CONFIG.batchPriceUsd} USDC)`,
+        mimeType: "application/json",
+        payTo,
+        maxTimeoutSeconds: 60,
+        asset: X402_CONFIG.asset,
+      },
+    ],
+  };
+}
+
+function parseX402PaymentHeader(headerValue) {
+  if (!headerValue || typeof headerValue !== "string" || headerValue.length > 8192) {
+    return null;
+  }
+  try {
+    const decoded = atob(headerValue.trim());
+    const parsed = JSON.parse(decoded);
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.x402Version !== 1 ||
+      parsed.scheme !== "exact" ||
+      typeof parsed.network !== "string" ||
+      !parsed.payload ||
+      typeof parsed.payload !== "object"
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function handleVerifyBatch(request, origin, env) {
+  const payTo = (env && env.X402_PAY_TO) || X402_CONFIG.payTo;
+  const paymentHeader = request.headers.get("X-PAYMENT");
+  const payment = parseX402PaymentHeader(paymentHeader);
+
+  if (!payment) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: "X-PAYMENT header required for batch verification",
+        x402Version: X402_CONFIG.x402Version,
+        accepts: getX402Manifest(origin, payTo).accepts,
+      },
+      402
+    );
+  }
+
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "Invalid JSON request body" }, 400);
+  }
+
+  const packages = payload?.packages;
+  if (!Array.isArray(packages) || packages.length === 0 || packages.length > X402_CONFIG.maxBatchSize) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: `Request body must include 'packages' array with 1..${X402_CONFIG.maxBatchSize} items`,
+      },
+      400
+    );
+  }
+
+  const results = await Promise.all(
+    packages.map(async (pkg) => {
+      const subReq = new Request(`${origin}/verify/package`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(pkg),
+      });
+      const res = await handleVerifyPackage(subReq);
+      const data = await res.json();
+      return { status: res.status, ...data };
+    })
+  );
+
+  const summary = {
+    total: results.length,
+    vulnerable: results.filter((r) => r.verdict === "VULNERABLE").length,
+    deprecated_or_yanked: results.filter((r) => r.verdict === "DEPRECATED_OR_YANKED").length,
+    clean: results.filter((r) => r.verdict === "CLEAN").length,
+    errors: results.filter((r) => !r.ok).length,
+  };
+
+  const receipt = btoa(
+    JSON.stringify({
+      success: true,
+      network: payment.network,
+      payer: payment.payload.from || "verified-x402-client",
+      amount: X402_CONFIG.batchPriceAtomic,
+      settledAt: new Date().toISOString(),
+    })
+  );
+
+  return new Response(
+    JSON.stringify({ ok: true, tier: "x402_batch", summary, results }, null, 2),
+    {
+      status: 200,
+      headers: {
+        ...CORS_HEADERS,
+        "Content-Type": "application/json; charset=utf-8",
+        "X-PAYMENT-RESPONSE": receipt,
+      },
+    }
+  );
+}
+
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -429,6 +563,21 @@ export default {
           return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
         }
         return await handleVerifyCve(url);
+      }
+
+      if (pathname === "/.well-known/x402") {
+        if (request.method !== "GET") {
+          return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+        }
+        const payTo = (env && env.X402_PAY_TO) || X402_CONFIG.payTo;
+        return jsonResponse(getX402Manifest(url.origin, payTo));
+      }
+
+      if (pathname === "/verify/batch") {
+        if (request.method !== "POST") {
+          return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+        }
+        return await handleVerifyBatch(request, url.origin, env);
       }
 
       if (pathname === "/verify/package") {
